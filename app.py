@@ -1,7 +1,7 @@
 import os
 import streamlit as st
 
-from dotenv import load_dotenv
+
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain.chains import RetrievalQA
 from langchain_community.vectorstores import FAISS
@@ -9,6 +9,8 @@ from langchain_core.prompts import PromptTemplate
 from langchain_groq import ChatGroq
 
 # Load local .env
+from dotenv import load_dotenv
+
 load_dotenv()
 
 # FAISS Database Path
