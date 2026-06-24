@@ -1,24 +1,33 @@
 import os
 import streamlit as st
 
-from dotenv import load_dotenv, find_dotenv
-
+from dotenv import load_dotenv
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain.chains import RetrievalQA
 from langchain_community.vectorstores import FAISS
 from langchain_core.prompts import PromptTemplate
 from langchain_groq import ChatGroq
 
-
-# Load Environment Variables
-load_dotenv(find_dotenv())
-
+# Load local .env
+load_dotenv()
 
 # FAISS Database Path
 DB_FAISS_PATH = "vectorstore/db_faiss"
 
 
-# Load Vector Store
+# -------------------------
+# API KEY HANDLER
+# -------------------------
+def get_groq_key():
+    try:
+        return st.secrets["GROQ_API_KEY"]
+    except Exception:
+        return os.getenv("GROQ_API_KEY")
+
+
+# -------------------------
+# VECTOR STORE
+# -------------------------
 @st.cache_resource
 def get_vectorstore():
 
@@ -26,32 +35,37 @@ def get_vectorstore():
         model_name="sentence-transformers/all-MiniLM-L6-v2"
     )
 
-    db = FAISS.load_local(
-        DB_FAISS_PATH,
-        embedding_model,
-        allow_dangerous_deserialization=True
-    )
+    try:
+        db = FAISS.load_local(
+            DB_FAISS_PATH,
+            embedding_model,
+            allow_dangerous_deserialization=True
+        )
 
-    return db
+        return db
+
+    except Exception as e:
+        st.error(f"Failed to load FAISS Index: {e}")
+        return None
 
 
-# Custom Prompt Template
+# -------------------------
+# PROMPT
+# -------------------------
 def set_custom_prompt():
 
-    CUSTOM_PROMPT_TEMPLATE = """
-You are an expert AI medical assistant.
+    template = """
+You are a professional AI Medical Assistant.
 
-Use ONLY the provided medical information to answer the user's question.
+Answer ONLY from the provided context.
 
-Instructions:
-- Provide direct medical answers.
-- Summarize clearly and professionally.
-- Use the retrieved medical information carefully.
-- If partial information exists, provide the best possible answer.
-- Do NOT say:
-  "The context does not explicitly define..."
-- If the answer truly does not exist, say:
-  "I could not find the answer in the medical documents."
+Rules:
+1. Do not hallucinate.
+2. Do not make up medical facts.
+3. If answer is not available, say:
+   "I could not find the answer in the medical documents."
+4. Keep responses concise.
+5. Recommend consulting a healthcare professional when appropriate.
 
 Context:
 {context}
@@ -59,22 +73,29 @@ Context:
 Question:
 {question}
 
-Helpful Answer:
+Answer:
 """
 
-    prompt = PromptTemplate(
-        template=CUSTOM_PROMPT_TEMPLATE,
+    return PromptTemplate(
+        template=template,
         input_variables=["context", "question"]
     )
 
-    return prompt
 
-
-# Load Groq LLM
+# -------------------------
+# LLM
+# -------------------------
 def load_llm():
 
+    groq_api_key = get_groq_key()
+
+    if not groq_api_key:
+        raise ValueError(
+            "GROQ_API_KEY not found. Add it to .env or Streamlit Secrets."
+        )
+
     llm = ChatGroq(
-        groq_api_key=os.getenv("GROQ_API_KEY"),
+        groq_api_key=groq_api_key,
         model_name="llama-3.1-8b-instant",
         temperature=0.0
     )
@@ -82,7 +103,9 @@ def load_llm():
     return llm
 
 
-# Main Streamlit App
+# -------------------------
+# MAIN APP
+# -------------------------
 def main():
 
     st.set_page_config(
@@ -91,43 +114,40 @@ def main():
         layout="wide"
     )
 
-    st.title("🩺 Ask Medical Chatbot!")
+    st.title("🩺 Medical RAG Chatbot")
 
     st.markdown(
         """
-Ask medical-related questions from the uploaded medical documents.
+Ask medical questions based on the uploaded medical knowledge base.
 """
     )
 
-    # Store Chat History
+    # Chat History
     if "messages" not in st.session_state:
         st.session_state.messages = []
 
-    # Display Chat Messages
     for message in st.session_state.messages:
 
         with st.chat_message(message["role"]):
-
             st.markdown(message["content"])
 
-    # Chat Input
-    prompt = st.chat_input(
+    user_query = st.chat_input(
         "Ask your medical question..."
     )
 
-    if prompt:
+    if user_query:
 
         # Display User Message
-        st.chat_message("user").markdown(prompt)
+        with st.chat_message("user"):
+            st.markdown(user_query)
 
         st.session_state.messages.append(
             {
                 "role": "user",
-                "content": prompt
+                "content": user_query
             }
         )
 
-        # Greeting Handling
         greetings = [
             "hi",
             "hello",
@@ -137,24 +157,23 @@ Ask medical-related questions from the uploaded medical documents.
             "good evening"
         ]
 
-        if prompt.lower().strip() in greetings:
+        if user_query.lower().strip() in greetings:
 
-            greeting_response = """
-Hello 
+            response_text = """
+Hello 👋
 
-I am your Medical Chatbot 
+I am your Medical RAG Assistant.
 
-Ask me any medical-related medical question.
+Ask me any medical question related to the knowledge base.
 """
 
-            st.chat_message(
-                "assistant"
-            ).markdown(greeting_response)
+            with st.chat_message("assistant"):
+                st.markdown(response_text)
 
             st.session_state.messages.append(
                 {
                     "role": "assistant",
-                    "content": greeting_response
+                    "content": response_text
                 }
             )
 
@@ -162,18 +181,11 @@ Ask me any medical-related medical question.
 
         try:
 
-            # Load Vector Store
             vectorstore = get_vectorstore()
 
             if vectorstore is None:
+                st.stop()
 
-                st.error(
-                    "Failed to load vector database."
-                )
-
-                return
-
-            # Create Retrieval QA Chain
             qa_chain = RetrievalQA.from_chain_type(
 
                 llm=load_llm(),
@@ -181,7 +193,11 @@ Ask me any medical-related medical question.
                 chain_type="stuff",
 
                 retriever=vectorstore.as_retriever(
-                    search_kwargs={"k": 5}
+                    search_type="mmr",
+                    search_kwargs={
+                        "k": 3,
+                        "fetch_k": 10
+                    }
                 ),
 
                 return_source_documents=True,
@@ -191,67 +207,49 @@ Ask me any medical-related medical question.
                 }
             )
 
-            # Generate Response
-            with st.spinner(
-                "Generating response..."
-            ):
+            with st.spinner("Searching medical knowledge base..."):
 
                 response = qa_chain.invoke(
-                    {"query": prompt}
+                    {"query": user_query}
                 )
 
-            result = response["result"]
+            answer = response["result"]
 
-            source_documents = response[
-                "source_documents"
-            ]
+            source_documents = response["source_documents"]
 
-            # Format Sources
-            formatted_sources = ""
+            # Assistant Response
+            with st.chat_message("assistant"):
 
-            for i, doc in enumerate(
-                source_documents
-            ):
+                st.markdown(answer)
 
-                formatted_sources += f"""
+                st.markdown("---")
+                st.subheader("📚 Sources")
 
-### Source {i+1}
+                for i, doc in enumerate(source_documents):
 
-Page:
-{doc.metadata.get('page', 'N/A')}
+                    page = doc.metadata.get(
+                        "page",
+                        "N/A"
+                    )
 
-Content:
-{doc.page_content[:300]}...
-"""
+                    with st.expander(
+                        f"Source {i+1} | Page {page}"
+                    ):
+                        st.write(
+                            doc.page_content[:700] + "..."
+                        )
 
-            # Final Response
-            final_response = f"""
-{result}
-
----
-
-## Source Documents
-
-{formatted_sources}
-"""
-
-            # Display Assistant Response
-            st.chat_message(
-                "assistant"
-            ).markdown(final_response)
-
-            # Save Chat History
             st.session_state.messages.append(
                 {
                     "role": "assistant",
-                    "content": final_response
+                    "content": answer
                 }
             )
 
         except Exception as e:
 
             st.error(
-                f"Error: {str(e)}"
+                f"Application Error: {str(e)}"
             )
 
 
